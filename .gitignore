@@ -3,3 +3,8 @@ labels_out/
 *.db
 __pycache__/
 *.pyc
+results/last_run.zip
+results/frcnn-mobilenetv3.pt
+results/yolov5/**/*.pt
+results/yolov5/**/*.zip
+results/yolov5/**/*.torchscript
