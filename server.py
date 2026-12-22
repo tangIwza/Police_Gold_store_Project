@@ -88,6 +88,8 @@ def img_to_base64(bgr_img: Optional[np.ndarray], quality: int = 86) -> str:
 
 def find_initial_model() -> Path:
     candidates = [
+        MODELS_DIR / "clip_overfit_yolo11n_reviewed_v3.pt",
+        MODELS_DIR / "clip_overfit_yolo11n_reviewed_v2.pt",
         MODELS_DIR / "combined50.pt",
         MODELS_DIR / "yolov5s_best_100ep.pt",
         MODELS_DIR / "yolov5s_best_10ep.pt",
@@ -108,6 +110,7 @@ def list_available_models() -> List[dict]:
         "combined50.pt": "Combined 50 · YOLOv5s · weapon",
         "e01.pt": "E01 · V4 50 epochs · weapon",
         "clip_overfit_yolo11n_reviewed_v2.pt": "คลิป Drive · ปรับ label รอบ 2 · YOLO11n",
+        "clip_overfit_yolo11n_reviewed_v3.pt": "คลิป Drive · ปรับ label รอบ 3 · YOLO11n",
         "yolov5s_best_100ep.pt": "YOLOv5s Best (100 Epochs — mAP@0.5: 92.5%)",
         "yolov5s_best_10ep.pt": "YOLOv5s (10 Epochs — mAP@0.5: 86.0%)",
         "frcnn-mobilenetv3.pt": "Faster R-CNN MobileNetV3 (COCO 3-Class)",

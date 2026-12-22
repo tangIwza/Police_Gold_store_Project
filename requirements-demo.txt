@@ -1,0 +1,10 @@
+-r results/yolov5/requirements.txt
+torch==2.7.0
+torchvision==0.22.0
+ultralytics==8.3.134
+opencv-python==4.11.0.86
+numpy==1.26.4
+fastapi==0.168.3
+uvicorn==0.30.6
+python-multipart==0.0.36
+pydantic==2.12.5
