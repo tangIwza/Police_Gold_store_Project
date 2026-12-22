@@ -1,7 +1,10 @@
 import base64
+import asyncio
+import functools
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -22,7 +25,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # Fix Linux-trained PosixPath pickle checkpoints on Windows
-pathlib.PosixPath = pathlib.WindowsPath
+if os.name == "nt":
+    pathlib.PosixPath = pathlib.WindowsPath
 
 # Compatibility shim for YOLOv5 expecting ultralytics.yolo.utils.checks
 try:
@@ -84,6 +88,7 @@ def img_to_base64(bgr_img: Optional[np.ndarray], quality: int = 86) -> str:
 
 def find_initial_model() -> Path:
     candidates = [
+        MODELS_DIR / "combined50.pt",
         MODELS_DIR / "yolov5s_best_100ep.pt",
         MODELS_DIR / "yolov5s_best_10ep.pt",
         RESULTS_DIR / "yolov5" / "yolov5" / "runs" / "train" / "exp3" / "weights" / "best.pt",
@@ -100,6 +105,9 @@ def find_initial_model() -> Path:
 def list_available_models() -> List[dict]:
     items = []
     descriptions = {
+        "combined50.pt": "Combined 50 · YOLOv5s · weapon",
+        "e01.pt": "E01 · V4 50 epochs · weapon",
+        "clip_overfit_yolo11n_reviewed_v2.pt": "คลิป Drive · ปรับ label รอบ 2 · YOLO11n",
         "yolov5s_best_100ep.pt": "YOLOv5s Best (100 Epochs — mAP@0.5: 92.5%)",
         "yolov5s_best_10ep.pt": "YOLOv5s (10 Epochs — mAP@0.5: 86.0%)",
         "frcnn-mobilenetv3.pt": "Faster R-CNN MobileNetV3 (COCO 3-Class)",
@@ -131,6 +139,7 @@ class WeaponDetectionEngine:
     CLASS_COLORS: Dict[int, Tuple[int, int, int]] = {
         0: (15, 155, 245),   # Knife: Bright Amber/Orange (BGR)
         1: (45, 45, 235),    # Pistol/Gun: Crimson Red (BGR)
+        2: (230, 120, 20),   # Helmet: Blue (BGR)
     }
 
     WEAPON_CLASS_NAMES: Dict[int, str] = {
@@ -140,6 +149,9 @@ class WeaponDetectionEngine:
 
     def __init__(self, model_path: Path):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.ultralytics_device = "cuda" if torch.cuda.is_available() else (
+            "mps" if torch.backends.mps.is_available() else "cpu"
+        )
         self.conf_threshold: float = 0.25
         self.iou_threshold: float = 0.45
         self.model_path: Path = Path(model_path)
@@ -159,6 +171,18 @@ class WeaponDetectionEngine:
             self.yolo_model = None
             self.architecture = "Faster R-CNN MobileNetV3"
             self.raw_names = {0: "weapon", 1: "knife", 2: "pistol"}
+            self.model_path = path
+            return
+
+        if "_yolo11s_" in path.name or path.name.startswith("clip_overfit_yolo11n"):
+            from ultralytics import YOLO
+            net = YOLO(str(path), task="detect")
+            if net.names not in ({0: "weapon"}, {0: "knife", 1: "weapon", 2: "helmet"}):
+                raise ValueError("Expected a single weapon class")
+            self.yolo_model = net
+            self.frcnn_model = None
+            self.architecture = "YOLO11s Object Detector"
+            self.raw_names = net.names
             self.model_path = path
             return
 
@@ -225,6 +249,23 @@ class WeaponDetectionEngine:
 
     def _predict_yolov5(self, frame: np.ndarray) -> List[dict]:
         h, w = frame.shape[:2]
+        if self.architecture == "YOLO11s Object Detector":
+            image_size = 960 if self.model_path.name in {
+                "clip_overfit_yolo11n_expanded.pt", "clip_overfit_yolo11n_confidence.pt",
+                "clip_overfit_yolo11n_reviewed_v2.pt"
+            } else 640
+            try:
+                result = self.yolo_model.predict(frame, imgsz=image_size, device=self.ultralytics_device,
+                    conf=self.conf_threshold, iou=self.iou_threshold, max_det=100, verbose=False)[0]
+            except RuntimeError:
+                if self.ultralytics_device != "mps":
+                    raise
+                self.ultralytics_device = "cpu"
+                result = self.yolo_model.predict(frame, imgsz=image_size, device="cpu",
+                    conf=self.conf_threshold, iou=self.iou_threshold, max_det=100, verbose=False)[0]
+            return [dict(class_id=int(cid), class_name=self.raw_names[int(cid)], confidence=round(score, 2),
+                         bbox=[round(x) for x in (x1, y1, x2, y2)])
+                    for x1,y1,x2,y2,score,cid in result.boxes.data.cpu().tolist()]
         im = letterbox(frame, 640, stride=self.yolo_model.stride, auto=self.yolo_model.pt)[0]
         im = im.transpose((2, 0, 1))[::-1]  # BGR to RGB, HWC to CHW
         im = np.ascontiguousarray(im)
@@ -251,7 +292,9 @@ class WeaponDetectionEngine:
             for *xyxy, conf, cls in det.cpu().numpy():
                 raw_id = int(cls)
                 raw_name = str(self.raw_names.get(raw_id, raw_id)).lower()
-                if "knife" in raw_name or raw_id == 0:
+                if raw_name == "weapon":
+                    cid, cname = raw_id, "weapon"
+                elif "knife" in raw_name or raw_id == 0:
                     cid, cname = 0, "knife"
                 else:
                     cid, cname = 1, "pistol"
@@ -279,13 +322,13 @@ class WeaponDetectionEngine:
         else:
             detections = self._predict_yolov5(frame)
 
-        counts = {"knife": 0, "pistol": 0}
+        counts = {"knife": 0, "pistol": 0, "weapon": 0, "helmet": 0}
         yolo_txt_lines: List[str] = []
 
         scale_factor = max(0.6, min(2.2, min(w, h) / 720.0))
-        box_thickness = max(2, int(round(2.6 * scale_factor)))
-        font_scale = 0.60 * scale_factor
-        font_thickness = max(1, int(round(1.8 * scale_factor)))
+        box_thickness = max(3, int(round(4.0 * scale_factor)))
+        font_scale = 0.80 * scale_factor
+        font_thickness = max(2, int(round(2.0 * scale_factor)))
 
         for det in detections:
             cid = det["class_id"]
@@ -303,17 +346,19 @@ class WeaponDetectionEngine:
             yolo_txt_lines.append(f"{cid} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
 
             color = self.CLASS_COLORS.get(cid, (45, 45, 235))
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 0), box_thickness + 3)
             cv2.rectangle(annotated, (x1, y1), (x2, y2), color, box_thickness)
 
-            label = f"{cname.upper()} {conf:.2f}"
+            label = f"{cname.upper()} {conf:.0%}"
             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thickness)
-            label_y1 = max(0, y1 - th - 10)
+            label_x = max(0, min(x1, w - tw - 12))
+            label_y1 = y1 - th - 12 if y1 >= th + 12 else min(h - th - 12, y1 + box_thickness)
             label_y2 = label_y1 + th + 10
-            cv2.rectangle(annotated, (x1, label_y1), (x1 + tw + 12, label_y2), color, -1)
+            cv2.rectangle(annotated, (label_x, label_y1), (label_x + tw + 12, label_y2), (0, 0, 0), -1)
             cv2.putText(
                 annotated,
                 label,
-                (x1 + 6, label_y2 - 5),
+                (label_x + 6, label_y2 - 5),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 font_scale,
                 (255, 255, 255),
@@ -323,9 +368,12 @@ class WeaponDetectionEngine:
 
         knives_cnt = counts["knife"]
         pistols_cnt = counts["pistol"]
-        total_weapons = knives_cnt + pistols_cnt
+        total_weapons = counts["knife"] + counts["pistol"] + counts["weapon"]
 
-        if pistols_cnt > 0 and knives_cnt > 0:
+        if counts["weapon"]:
+            threat_status = "WEAPON_DETECTED"
+            is_safe = False
+        elif pistols_cnt > 0 and knives_cnt > 0:
             threat_status = "CRITICAL_MULTI"
             is_safe = False
         elif pistols_cnt > 0:
@@ -338,25 +386,30 @@ class WeaponDetectionEngine:
             threat_status = "CLEAR"
             is_safe = True
 
-        # Top HUD status overlay
-        hud_color = (40, 180, 60) if is_safe else (38, 38, 225)
-        status_label = "SAFE / CLEAR" if is_safe else "WEAPON ALERT"
-        hud_text = (
-            f"{status_label}: Pistols={pistols_cnt} | Knives={knives_cnt} [{self.model_path.name}]"
-        )
-        (htw, hth), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, font_scale * 0.95, font_thickness)
-        cv2.rectangle(annotated, (14, 14), (14 + htw + 24, 14 + hth + 18), (15, 23, 42), -1)
-        cv2.rectangle(annotated, (14, 14), (20, 14 + hth + 18), hud_color, -1)
-        cv2.putText(
-            annotated,
-            hud_text,
-            (28, 14 + hth + 5),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale * 0.95,
-            (255, 255, 255),
-            font_thickness,
-            cv2.LINE_AA,
-        )
+        if self.raw_names != {0: "knife", 1: "weapon", 2: "helmet"}:
+            # Top HUD status overlay
+            hud_color = (40, 180, 60) if is_safe else (38, 38, 225)
+            status_label = "SAFE / CLEAR" if is_safe else "WEAPON ALERT"
+            hud_text = (
+                f"{status_label}: Pistols={pistols_cnt} | Knives={knives_cnt} [{self.model_path.name}]"
+            )
+            if self.raw_names == {0: "weapon"}:
+                hud_text = f"Weapons={total_weapons} [{self.model_path.name}]"
+            elif self.raw_names == {0: "knife", 1: "weapon", 2: "helmet"}:
+                hud_text = f"WEAPON {counts['weapon']}  KNIFE {knives_cnt}  HELMET {counts['helmet']}"
+            (htw, hth), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, font_scale * 0.95, font_thickness)
+            cv2.rectangle(annotated, (14, 14), (14 + htw + 24, 14 + hth + 18), (15, 23, 42), -1)
+            cv2.rectangle(annotated, (14, 14), (20, 14 + hth + 18), hud_color, -1)
+            cv2.putText(
+                annotated,
+                hud_text,
+                (28, 14 + hth + 5),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale * 0.95,
+                (255, 255, 255),
+                font_thickness,
+                cv2.LINE_AA,
+            )
 
         if not is_safe:
             cv2.rectangle(annotated, (0, 0), (w - 1, h - 1), (38, 38, 225), max(3, box_thickness))
@@ -379,9 +432,16 @@ class RuntimeState:
     def __init__(self):
         self.cap: Optional[cv2.VideoCapture] = None
         self.is_running: bool = False
+        self.is_paused: bool = False
+        self.worker: Optional[threading.Thread] = None
+        self.stream_revision: int = 0
+        self.stream_error: str = ""
+        self.control_lock = threading.RLock()
         self.source: str = "0"
         self.fps: float = 0.0
         self.latest_jpeg: Optional[bytes] = None
+        self.frame_number: int = 0
+        self.analysis_fps_limit: int = 5
         self.lock = threading.Lock()
 
         self.current_prediction: dict = {
@@ -397,6 +457,7 @@ class RuntimeState:
         self.total_frames_tested: int = 0
         self.total_knives_detected: int = 0
         self.total_pistols_detected: int = 0
+        self.total_generic_detected = 0
         self.last_labeled_video_url: str = ""
 
     def add_log(
@@ -441,6 +502,7 @@ def record_stream_detection(annotated: np.ndarray, info: dict, source_tag: str =
     if info["total_boxes"] > 0 and (now - runtime.last_log_time >= 2.5):
         runtime.last_log_time = now
         runtime.total_knives_detected += c.get("knife", 0)
+        runtime.total_generic_detected += c.get("weapon", 0)
         runtime.total_pistols_detected += c.get("pistol", 0)
 
         ts_file = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -456,39 +518,67 @@ def record_stream_detection(annotated: np.ndarray, info: dict, source_tag: str =
             info["total_boxes"],
             snapshot_url=f"/captures/{img_name}",
             label_url=f"/labels_out/{txt_name}",
-            message=f"[{source_tag}] Detected {info['total_boxes']} weapon(s) (pistol: {c['pistol']}, knife: {c['knife']})",
+            message=f"[{source_tag}] Detected {info['total_boxes']} weapon(s) [{engine.model_path.name}]",
         )
 
 
 def camera_worker():
-    prev_time = time.time()
-    while runtime.is_running and runtime.cap is not None:
-        ret, frame = runtime.cap.read()
-        if not ret or frame is None:
-            if not str(runtime.source).isdigit() and os.path.exists(str(runtime.source)):
-                runtime.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    prev_time = time.monotonic()
+    failed_reads = 0
+    is_video_file = Path(runtime.source).is_file()
+    source_fps = runtime.cap.get(cv2.CAP_PROP_FPS) if is_video_file else 0
+    if not 0 < source_fps <= 240:
+        source_fps = 0
+    try:
+        while runtime.is_running and runtime.cap is not None:
+            if runtime.is_paused:
+                time.sleep(0.1)
+                prev_time = time.monotonic()
                 continue
-            time.sleep(0.05)
-            continue
+            frame_start = time.monotonic()
+            ret, frame = runtime.cap.read()
+            if not ret or frame is None:
+                if not str(runtime.source).isdigit() and os.path.exists(str(runtime.source)):
+                    failed_reads += 1
+                    if failed_reads > 1:
+                        raise RuntimeError("ไม่สามารถอ่านเฟรมวิดีโอได้")
+                    runtime.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                time.sleep(0.05)
+                continue
+            failed_reads = 0
 
-        annotated, info = engine.predict_frame(frame)
-        record_stream_detection(annotated, info, source_tag="Video/Stream")
+            annotated, info = engine.predict_frame(frame)
+            record_stream_detection(annotated, info, source_tag="Video/Stream")
 
-        now = time.time()
-        runtime.fps = round(1.0 / max(1e-4, now - prev_time), 1)
-        prev_time = now
+            now = time.monotonic()
+            runtime.fps = round(1.0 / max(1e-4, now - prev_time), 1)
+            prev_time = now
 
-        disp = annotated
-        if disp.shape[1] > 1280:
-            scale = 1280.0 / disp.shape[1]
-            disp = cv2.resize(disp, (1280, int(disp.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+            disp = annotated
+            if disp.shape[1] > 1280:
+                scale = 1280.0 / disp.shape[1]
+                disp = cv2.resize(disp, (1280, int(disp.shape[0] * scale)), interpolation=cv2.INTER_AREA)
 
-        ok, buf = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
-        if ok:
-            with runtime.lock:
-                runtime.latest_jpeg = buf.tobytes()
+            ok, buf = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+            if ok:
+                with runtime.lock:
+                    runtime.latest_jpeg = buf.tobytes()
+                    runtime.frame_number += 1
 
-        time.sleep(0.01)
+            target_fps = runtime.analysis_fps_limit
+            if is_video_file and source_fps:
+                for _ in range(max(0, round(source_fps / target_fps) - 1)):
+                    if not runtime.is_running or runtime.is_paused or not runtime.cap.grab():
+                        break
+            remaining = 1.0 / target_fps - (time.monotonic() - frame_start)
+            while remaining > 0 and runtime.is_running and not runtime.is_paused:
+                time.sleep(min(remaining, 0.05))
+                remaining = 1.0 / target_fps - (time.monotonic() - frame_start)
+    except Exception as exc:
+        runtime.stream_error = f"วิดีโอหยุดเนื่องจากข้อผิดพลาด: {exc}"
+        runtime.is_running = False
+        runtime.is_paused = False
 
 
 app = FastAPI(title="Gun & Knife Detection & Auto-Labeling Workbench (YOLOv5s & Faster R-CNN)")
@@ -522,6 +612,10 @@ def get_status():
     sample_video_exists = (VIDEOS_DIR / "Gun_Knife_Sample_Video.mp4").exists()
     return {
         "is_running": runtime.is_running,
+        "is_paused": runtime.is_paused,
+        "stream_revision": runtime.stream_revision,
+        "stream_error": runtime.stream_error,
+        "analysis_fps_limit": runtime.analysis_fps_limit,
         "source": runtime.source,
         "fps": runtime.fps if runtime.is_running else 0.0,
         "threshold": round(engine.conf_threshold, 2),
@@ -529,11 +623,12 @@ def get_status():
         "architecture": engine.architecture,
         "available_models": list_available_models(),
         "task": "detect",
-        "classes": engine.WEAPON_CLASS_NAMES,
+        "classes": engine.raw_names,
         "current_prediction": runtime.current_prediction,
         "total_frames_tested": runtime.total_frames_tested,
         "total_knives_detected": runtime.total_knives_detected,
         "total_pistols_detected": runtime.total_pistols_detected,
+        "total_generic_detected": runtime.total_generic_detected,
         "sample_video_available": sample_video_exists,
         "last_labeled_video_url": runtime.last_labeled_video_url,
     }
@@ -543,6 +638,18 @@ def get_status():
 def set_threshold(req: ThresholdRequest):
     engine.conf_threshold = max(0.05, min(0.95, float(req.threshold)))
     return {"success": True, "threshold": engine.conf_threshold}
+
+
+class AnalysisRateRequest(BaseModel):
+    fps: int
+
+
+@app.post("/api/video/analysis-rate")
+def set_analysis_rate(req: AnalysisRateRequest):
+    if req.fps not in (5, 10, 15):
+        raise HTTPException(status_code=400, detail="รองรับ 5, 10 หรือ 15 FPS")
+    runtime.analysis_fps_limit = req.fps
+    return {"success": True, "fps": req.fps}
 
 
 @app.post("/api/select_model")
@@ -597,9 +704,18 @@ async def upload_model(file: UploadFile = File(...)):
     }
 
 
+def serialized_video_control(func):
+    @functools.wraps(func)
+    def wrapped(*args, **kwargs):
+        with runtime.control_lock:
+            return func(*args, **kwargs)
+    return wrapped
+
+
 @app.post("/api/camera/start")
+@serialized_video_control
 def start_camera(req: CameraStartRequest):
-    if runtime.is_running:
+    if runtime.worker is not None or runtime.cap is not None:
         stop_camera()
 
     src_str = req.source.strip()
@@ -620,6 +736,11 @@ def start_camera(req: CameraStartRequest):
 
     runtime.cap = cap
     runtime.source = src_str
+    runtime.is_paused = False
+    runtime.stream_error = ""
+    runtime.stream_revision += 1
+    with runtime.lock:
+        runtime.latest_jpeg = None
     runtime.is_running = True
     runtime.add_log(
         "SYSTEM",
@@ -627,19 +748,44 @@ def start_camera(req: CameraStartRequest):
         0,
         message=f"Started Gun & Knife video/stream detection (Source: {Path(src_str).name if not src_str.isdigit() else src_str})",
     )
-    threading.Thread(target=camera_worker, daemon=True).start()
+    runtime.worker = threading.Thread(target=camera_worker, daemon=True)
+    runtime.worker.start()
     return {"success": True, "source": src_str}
 
 
 @app.post("/api/camera/stop")
+@serialized_video_control
 def stop_camera():
     runtime.is_running = False
-    time.sleep(0.1)
+    runtime.is_paused = False
+    if runtime.worker is not None:
+        runtime.worker.join(timeout=10)
+        if runtime.worker.is_alive():
+            raise HTTPException(status_code=503, detail="กำลังหยุดวิดีโอ กรุณาลองอีกครั้ง")
+        runtime.worker = None
     if runtime.cap is not None:
         runtime.cap.release()
         runtime.cap = None
     runtime.latest_jpeg = None
     return {"success": True}
+
+
+@app.post("/api/video/pause")
+@serialized_video_control
+def pause_video():
+    if not runtime.is_running or not Path(runtime.source).is_file():
+        raise HTTPException(status_code=400, detail="ยังไม่มีคลิปวิดีโอที่กำลังเล่น")
+    runtime.is_paused = True
+    return {"success": True, "is_paused": True}
+
+
+@app.post("/api/video/resume")
+@serialized_video_control
+def resume_video():
+    if not runtime.is_running or not Path(runtime.source).is_file():
+        raise HTTPException(status_code=400, detail="ยังไม่มีคลิปวิดีโอที่หยุดไว้")
+    runtime.is_paused = False
+    return {"success": True, "is_paused": False}
 
 
 @app.post("/api/upload_video")
@@ -651,6 +797,30 @@ async def upload_video(file: UploadFile = File(...)):
         f.write(content)
 
     return start_camera(CameraStartRequest(source=str(save_path)))
+
+
+@app.get("/api/videos")
+def list_videos():
+    supported = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+    return {"videos": [
+        {"filename": path.name, "size_bytes": path.stat().st_size}
+        for path in sorted(VIDEOS_DIR.iterdir(), key=lambda p: (not p.name.startswith("Drive_"), p.name.lower()))
+        if path.is_file() and path.name.startswith("Drive_") and path.suffix.lower() in supported
+    ]}
+
+
+class VideoSelection(BaseModel):
+    filename: str
+
+
+@app.post("/api/videos/play")
+def play_saved_video(req: VideoSelection):
+    if Path(req.filename).name != req.filename:
+        raise HTTPException(status_code=400, detail="ชื่อไฟล์วิดีโอไม่ถูกต้อง")
+    path = VIDEOS_DIR / req.filename
+    if not path.is_file() or path.suffix.lower() not in {".mp4", ".avi", ".mov", ".mkv", ".webm"}:
+        raise HTTPException(status_code=404, detail="ไม่พบไฟล์วิดีโอ")
+    return start_camera(CameraStartRequest(source=str(path)))
 
 
 @app.post("/api/play_sample_video")
@@ -749,6 +919,7 @@ def _process_and_save_single_image(frame: np.ndarray, orig_filename: str) -> dic
 
     c = info["counts"]
     runtime.total_knives_detected += c.get("knife", 0)
+    runtime.total_generic_detected += c.get("weapon", 0)
     runtime.total_pistols_detected += c.get("pistol", 0)
 
     ts_file = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
@@ -768,7 +939,7 @@ def _process_and_save_single_image(frame: np.ndarray, orig_filename: str) -> dic
         info["total_boxes"],
         snapshot_url=f"/captures/{img_filename}",
         label_url=f"/labels_out/{txt_filename}",
-        message=f"[Image: {orig_filename}] Detected {info['total_boxes']} object(s) (pistol: {c['pistol']}, knife: {c['knife']})",
+        message=f"[Image: {orig_filename}] Detected {info['total_boxes']} object(s) [{engine.model_path.name}]",
     )
 
     return {
@@ -807,16 +978,19 @@ def test_sample_images():
     return {"results": results}
 
 
-def mjpeg_generator():
-    while runtime.is_running:
+async def mjpeg_generator():
+    sent_frame = -1
+    while True:
         with runtime.lock:
             frame_bytes = runtime.latest_jpeg
-        if frame_bytes:
+            frame_number = runtime.frame_number
+        if frame_bytes and frame_number != sent_frame:
+            sent_frame = frame_number
             yield (
                 b"--frame\r\n"
                 b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
             )
-        time.sleep(0.03)
+        await asyncio.sleep(0.05)
 
 
 @app.get("/api/video_feed")
@@ -824,6 +998,7 @@ def video_feed():
     return StreamingResponse(
         mjpeg_generator(),
         media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
     )
 
 
@@ -838,22 +1013,25 @@ def clear_logs():
     return {"success": True}
 
 
+def open_folder(folder: Path):
+    try:
+        if os.name == "nt":
+            os.startfile(str(folder))
+        else:
+            subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", str(folder)], check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise HTTPException(status_code=500, detail="ไม่สามารถเปิดโฟลเดอร์บนเครื่องเซิร์ฟเวอร์ได้") from exc
+    return {"success": True}
+
+
 @app.post("/api/open_captures")
 def open_captures():
-    try:
-        os.startfile(str(CAPTURES_DIR))
-    except Exception:
-        pass
-    return {"success": True}
+    return open_folder(CAPTURES_DIR)
 
 
 @app.post("/api/open_labels")
 def open_labels():
-    try:
-        os.startfile(str(LABELS_DIR))
-    except Exception:
-        pass
-    return {"success": True}
+    return open_folder(LABELS_DIR)
 
 
 app.mount("/captures", StaticFiles(directory=str(CAPTURES_DIR)), name="captures")
