@@ -173,6 +173,18 @@
       const [faceRegSubmitting, setFaceRegSubmitting] = useState(false);
       const [faceFeedKey, setFaceFeedKey] = useState(0);
 
+      // ================= LIVE ALARM ALERT SYSTEM =================
+      const [alarmSoundEnabled, setAlarmSoundEnabled] = useState(true);
+      const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState(false);
+      const [alarmAcknowledged, setAlarmAcknowledged] = useState(false);
+      const [testAlarmActive, setTestAlarmActive] = useState(false);
+      const [lastAlarmInfo, setLastAlarmInfo] = useState(null);
+
+      const audioCtxRef = useRef(null);
+      const lastAlarmSoundAtRef = useRef(0);
+      const lastNotifyAtRef = useRef(0);
+      const wasThreatActiveRef = useRef(false);
+
       const videoRef = useRef(null);
       const videoDisplayRef = useRef(null);
       const canvasRef = useRef(null);
@@ -800,6 +812,123 @@
       const clipModel = status.classes?.[2] === "helmet";
       const counts = pred.counts || { knife: 0, pistol: 0 };
 
+      const isThreatDetected = Boolean(
+        pred &&
+        pred.is_safe === false &&
+        (pred.total_boxes > 0 || ['WEAPON_DETECTED', 'PISTOL_DETECTED', 'KNIFE_DETECTED', 'CRITICAL_MULTI'].includes(pred.threat_status))
+      );
+      const isLiveAlarmActive = testAlarmActive || isThreatDetected;
+
+      const playAlarmSiren = () => {
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          if (!audioCtxRef.current) audioCtxRef.current = new AudioCtx();
+          const ctx = audioCtxRef.current;
+          if (ctx.state === 'suspended') ctx.resume();
+
+          const now = ctx.currentTime;
+          const tones = [
+            { freq: 880, start: 0.0, dur: 0.18 },
+            { freq: 660, start: 0.20, dur: 0.18 },
+            { freq: 940, start: 0.40, dur: 0.22 },
+          ];
+          tones.forEach(t => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(t.freq, now + t.start);
+            gain.gain.setValueAtTime(0.001, now + t.start);
+            gain.gain.exponentialRampToValueAtTime(0.14, now + t.start + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + t.start + t.dur);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + t.start);
+            osc.stop(now + t.start + t.dur + 0.02);
+          });
+        } catch (err) {
+          console.warn('Alarm audio blocked until user interaction:', err);
+        }
+      };
+
+      const toggleDesktopNotify = async () => {
+        if (!('Notification' in window)) {
+          showToast('เบราว์เซอร์นี้ไม่รองรับ Desktop Notification', 'error');
+          return;
+        }
+        if (!desktopNotifyEnabled) {
+          const perm = await Notification.requestPermission();
+          if (perm === 'granted') {
+            setDesktopNotifyEnabled(true);
+            showToast('เปิดการแจ้งเตือน Windows Desktop Notification แล้ว', 'success');
+          } else {
+            showToast('กรุณาอนุญาต Notification ในเบราว์เซอร์ก่อน', 'error');
+          }
+        } else {
+          setDesktopNotifyEnabled(false);
+          showToast('ปิดการแจ้งเตือน Desktop Notification แล้ว', 'info');
+        }
+      };
+
+      const triggerTestAlarm = () => {
+        setAlarmAcknowledged(false);
+        setTestAlarmActive(true);
+        const nowStr = new Date().toLocaleTimeString('th-TH');
+        setLastAlarmInfo({
+          time: nowStr,
+          label: 'TEST EMERGENCY ALARM',
+          detail: 'ทดสอบระบบสัญญาณเตือนภัยอาวุธ (Live Siren + Flashing Alert Banner)',
+        });
+        if (alarmSoundEnabled) playAlarmSiren();
+        if (desktopNotifyEnabled && 'Notification' in window && Notification.permission === 'granted') {
+          new Notification('🚨 WEAPON ALERT (TEST)', {
+            body: `Police Gold Store CCTV — ทดสอบสัญญาณเตือนภัยเวลา ${nowStr}`,
+          });
+        }
+        setTimeout(() => setTestAlarmActive(false), 6000);
+      };
+
+      useEffect(() => {
+        if (isThreatDetected) {
+          const now = Date.now();
+          if (!wasThreatActiveRef.current) {
+            setAlarmAcknowledged(false);
+          }
+          wasThreatActiveRef.current = true;
+          const nowStr = new Date().toLocaleTimeString('th-TH');
+          const summaryParts = [];
+          if (counts.weapon) summaryParts.push(`Weapon: ${counts.weapon}`);
+          if (counts.pistol) summaryParts.push(`Pistol: ${counts.pistol}`);
+          if (counts.knife) summaryParts.push(`Knife: ${counts.knife}`);
+          if (counts.helmet) summaryParts.push(`Helmet: ${counts.helmet}`);
+          const detail = summaryParts.join(' | ') || `Detected ${pred.total_boxes || 1} threat box(es)`;
+
+          setLastAlarmInfo({
+            time: nowStr,
+            label: pred.threat_status || 'WEAPON_DETECTED',
+            detail,
+          });
+
+          if (alarmSoundEnabled && !alarmAcknowledged && now - lastAlarmSoundAtRef.current >= 3200) {
+            lastAlarmSoundAtRef.current = now;
+            playAlarmSiren();
+          }
+          if (
+            desktopNotifyEnabled &&
+            'Notification' in window &&
+            Notification.permission === 'granted' &&
+            now - lastNotifyAtRef.current >= 8000
+          ) {
+            lastNotifyAtRef.current = now;
+            new Notification('🚨 WEAPON DETECTED — Police Gold Store CCTV', {
+              body: `${detail} (${nowStr})`,
+            });
+          }
+        } else {
+          wasThreatActiveRef.current = false;
+        }
+      }, [isThreatDetected, pred.total_boxes, pred.threat_status, counts.weapon, counts.pistol, counts.knife, alarmSoundEnabled, alarmAcknowledged, desktopNotifyEnabled]);
+
       return (
         <div className={`flex h-screen bg-slate-200 overflow-hidden relative ${isDark ? 'dark' : ''}`}>
           <video ref={videoRef} className="hidden" playsInline muted />
@@ -1067,7 +1196,42 @@
                 <h1 className="text-xl font-bold text-gray-800">{PAGE_INFO[activePage]?.title}</h1>
               </div>
 
-              <div className="flex items-center gap-2.5 shrink-0">
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={() => setAlarmSoundEnabled(v => !v)}
+                  title="เปิด/ปิดเสียงสัญญาณเตือนภัยเมื่อพบอาวุธ"
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                    alarmSoundEnabled
+                      ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
+                      : 'border-gray-200 bg-gray-100 text-gray-500 hover:bg-gray-200'
+                  }`}
+                >
+                  <Icon name={alarmSoundEnabled ? "volume-2" : "volume-x"} size={14} />
+                  <span className="hidden lg:inline">{alarmSoundEnabled ? 'เสียงเตือน: เปิด' : 'เสียงเตือน: ปิด'}</span>
+                </button>
+
+                <button
+                  onClick={toggleDesktopNotify}
+                  title="เปิด/ปิด Windows Desktop Notification"
+                  className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                    desktopNotifyEnabled
+                      ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                      : 'border-gray-200 bg-gray-50 text-gray-600 hover:bg-gray-100'
+                  }`}
+                >
+                  <Icon name="bell" size={14} />
+                  <span className="hidden xl:inline">{desktopNotifyEnabled ? 'Popup: เปิด' : 'Popup'}</span>
+                </button>
+
+                <button
+                  onClick={triggerTestAlarm}
+                  title="ทดสอบสัญญาณเตือนภัย (เสียง + แถบแดงแจ้งเตือน)"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold shadow-sm transition-colors"
+                >
+                  <Icon name="siren" size={14} />
+                  <span>ทดสอบ Alarm</span>
+                </button>
+
                 {isFacePage ? (
                   <button
                     onClick={openFaceCapturesFolder}
@@ -1099,6 +1263,44 @@
             </header>
 
             <main className="flex-1 overflow-y-auto p-6 space-y-6 modern-scrollbar">
+              {/* LIVE EMERGENCY ALARM BANNER */}
+              {isLiveAlarmActive && !alarmAcknowledged && (
+                <div className="rounded-xl bg-gradient-to-r from-red-700 via-red-600 to-rose-700 text-white p-4 shadow-lg border-2 border-red-400 flex flex-wrap items-center justify-between gap-4 animate-pulse">
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-11 h-11 rounded-xl bg-white/20 border border-white/30 flex items-center justify-center shrink-0">
+                      <Icon name="siren" size={24} className="text-white" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 text-[10px] font-black uppercase tracking-wider bg-white text-red-700 rounded">
+                          LIVE WEAPON ALARM
+                        </span>
+                        <span className="text-xs font-mono text-red-100">
+                          {lastAlarmInfo?.time || new Date().toLocaleTimeString('th-TH')}
+                        </span>
+                      </div>
+                      <p className="text-sm font-bold mt-0.5">
+                        ตรวจพบอาวุธในกล้อง CCTV! — {lastAlarmInfo?.detail || 'Weapon Detected'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setAlarmSoundEnabled(false)}
+                      className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 border border-white/30 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Icon name="volume-x" size={14} /> ปิดเสียง
+                    </button>
+                    <button
+                      onClick={() => { setAlarmAcknowledged(true); setTestAlarmActive(false); }}
+                      className="px-3.5 py-1.5 rounded-lg bg-white text-red-700 hover:bg-red-50 text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+                    >
+                      <Icon name="check-circle-2" size={14} /> รับทราบ (Acknowledge)
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* 1. KPI Summary Cards */}
               {isFacePage ? (
                 <div>
@@ -1209,7 +1411,11 @@
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                   {/* Left 8 Cols: Viewport & Input Mode Switcher */}
                   <div className="lg:col-span-8 space-y-6">
-                    <div className="bg-white rounded-xl border border-gray-100 shadow-sm overflow-hidden">
+                    <div className={`bg-white rounded-xl overflow-hidden transition-all ${
+                      isLiveAlarmActive
+                        ? 'border-2 border-red-600 ring-4 ring-red-500/35 shadow-xl shadow-red-600/20'
+                        : 'border border-gray-100 shadow-sm'
+                    }`}>
                       <div className="p-4 border-b border-gray-100 flex flex-wrap items-center justify-between gap-3">
                         <div className="flex items-center gap-2.5">
                           <div className="w-8 h-8 rounded-lg bg-red-50 text-red-700 flex items-center justify-center">
