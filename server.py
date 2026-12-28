@@ -18,11 +18,13 @@ import cv2
 import numpy as np
 import torch
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+from face_engine import FaceEngine
 
 # Fix Linux-trained PosixPath pickle checkpoints on Windows
 if os.name == "nt":
@@ -54,13 +56,26 @@ from utils.augmentations import letterbox  # noqa: E402
 from utils.general import non_max_suppression, scale_boxes  # noqa: E402
 
 MODELS_DIR = BASE_DIR / "models"
+FACE_MODELS_DIR = MODELS_DIR / "face"
+FACE_DB_DIR = BASE_DIR / "targets_db"
+FACE_CAPTURES_DIR = BASE_DIR / "face_captures"
 CAPTURES_DIR = BASE_DIR / "captures"
 LABELS_DIR = BASE_DIR / "labels_out"
 STATIC_DIR = BASE_DIR / "static"
 VIDEOS_DIR = BASE_DIR / "uploads"
 SAMPLE_IMAGES_DIR = VIDEOS_DIR / "sample_images"
 
-for _d in (MODELS_DIR, CAPTURES_DIR, LABELS_DIR, STATIC_DIR, VIDEOS_DIR, SAMPLE_IMAGES_DIR):
+for _d in (
+    MODELS_DIR,
+    FACE_MODELS_DIR,
+    FACE_DB_DIR,
+    FACE_CAPTURES_DIR,
+    CAPTURES_DIR,
+    LABELS_DIR,
+    STATIC_DIR,
+    VIDEOS_DIR,
+    SAMPLE_IMAGES_DIR,
+):
     _d.mkdir(parents=True, exist_ok=True)
 
 
@@ -1037,7 +1052,340 @@ def open_labels():
     return open_folder(LABELS_DIR)
 
 
+# ==============================================================================
+# FACE RECOGNITION (YuNet + SFace) ENGINE & /api/face/* ENDPOINTS
+# ==============================================================================
+face_engine = FaceEngine(str(FACE_MODELS_DIR), str(FACE_DB_DIR))
+face_engine.ensure_models()
+
+
+class FaceRuntime:
+    def __init__(self):
+        self.cap: Optional[cv2.VideoCapture] = None
+        self.is_running: bool = False
+        self.source: str = "0"
+        self.fps: float = 0.0
+        self.latest_jpeg: Optional[bytes] = None
+        self.frame_number: int = 0
+        self.worker: Optional[threading.Thread] = None
+        self.lock = threading.Lock()
+        self.control_lock = threading.RLock()
+        self.logs: List[dict] = []
+        self.last_log_time: Dict[str, float] = {}
+        self.active_detections: List[dict] = []
+        self.total_matches_count: int = 0
+
+    def add_log(
+        self,
+        event_type: str,
+        name: str,
+        score: float,
+        snapshot_url: str = "",
+        message: str = "",
+    ):
+        entry = {
+            "id": int(time.time() * 1000) + len(self.logs),
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "time_short": datetime.now().strftime("%H:%M:%S"),
+            "type": event_type,  # "MATCH", "SYSTEM", "REGISTER"
+            "name": name,
+            "score": round(score * 100, 1),
+            "snapshot_url": snapshot_url,
+            "message": message,
+        }
+        self.logs.insert(0, entry)
+        if len(self.logs) > 120:
+            self.logs = self.logs[:120]
+
+
+face_runtime = FaceRuntime()
+face_runtime.add_log(
+    "SYSTEM",
+    "System",
+    1.0,
+    message=f"Face Recognition Engine (YuNet + SFace) initialized with {len(face_engine.targets)} target(s).",
+)
+
+
+def _record_face_matches(annotated: np.ndarray, matches: List[dict], source_tag: str = "Camera"):
+    now = time.time()
+    for m in matches:
+        name = m["name"]
+        score = m["score"]
+        last_t = face_runtime.last_log_time.get(name, 0.0)
+        if now - last_t >= 3.0:
+            face_runtime.last_log_time[name] = now
+            face_runtime.total_matches_count += 1
+            ts_file = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"match_{name}_{ts_file}.jpg"
+            snap_path = FACE_CAPTURES_DIR / filename
+            imwrite_unicode(str(snap_path), annotated)
+            face_runtime.add_log(
+                "MATCH",
+                name,
+                score,
+                snapshot_url=f"/face_captures/{filename}",
+                message=f"[{source_tag}] Target '{name}' detected ({score * 100:.1f}%)",
+            )
+
+
+def face_camera_worker():
+    prev_time = time.time()
+    while face_runtime.is_running and face_runtime.cap is not None:
+        ret, frame = face_runtime.cap.read()
+        if not ret or frame is None:
+            if not str(face_runtime.source).isdigit() and os.path.exists(str(face_runtime.source)):
+                face_runtime.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                continue
+            time.sleep(0.05)
+            continue
+
+        annotated, matches = face_engine.process_frame(frame)
+
+        now = time.time()
+        dt = max(1e-4, now - prev_time)
+        face_runtime.fps = round(1.0 / dt, 1)
+        prev_time = now
+
+        face_runtime.active_detections = [
+            {"name": m["name"], "score": round(m["score"] * 100, 1)} for m in matches
+        ]
+        _record_face_matches(annotated, matches, source_tag="CCTV/Video")
+
+        disp = annotated
+        if disp.shape[1] > 1280:
+            scale = 1280.0 / disp.shape[1]
+            disp = cv2.resize(disp, (1280, int(disp.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+
+        ok, buf = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        if ok:
+            with face_runtime.lock:
+                face_runtime.latest_jpeg = buf.tobytes()
+                face_runtime.frame_number += 1
+
+        time.sleep(0.01)
+
+
+@app.get("/api/face/status")
+def get_face_status():
+    return {
+        "is_running": face_runtime.is_running,
+        "source": face_runtime.source,
+        "fps": face_runtime.fps if face_runtime.is_running else 0.0,
+        "threshold": round(face_engine.cosine_threshold, 3),
+        "targets_count": len(face_engine.targets),
+        "total_matches": face_runtime.total_matches_count,
+        "active_detections": face_runtime.active_detections if face_runtime.is_running else [],
+    }
+
+
+@app.get("/api/face/targets")
+def get_face_targets():
+    result = []
+    for name, data in face_engine.targets.items():
+        crop = data.get("face_crop")
+        result.append(
+            {
+                "name": name,
+                "image_base64": img_to_base64(crop, quality=88),
+                "dimensions": "128-D SFace Vector",
+                "status": "Active",
+            }
+        )
+    return {"targets": result}
+
+
+@app.post("/api/face/targets")
+async def register_face_target(name: str = Form(...), file: UploadFile = File(...)):
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Empty image file")
+
+    nparr = np.frombuffer(contents, np.uint8)
+    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(status_code=400, detail="Cannot decode image file")
+
+    faces = face_engine.detect_faces(img)
+    if len(faces) == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="ไม่พบใบหน้าในรูปภาพนี้ กรุณาใช้รูปภาพที่เห็นใบหน้าชัดเจน",
+        )
+
+    largest_idx = int(np.argmax(faces[:, 2] * faces[:, 3]))
+    best_face = faces[largest_idx]
+    feature, aligned_crop = face_engine.extract_embedding(img, best_face)
+
+    safe_name = "".join(c for c in name if c not in r'\/:*?"<>|').strip()
+    if not safe_name:
+        safe_name = f"Target_{len(face_engine.targets) + 1}"
+
+    save_img_path = FACE_DB_DIR / f"{safe_name}.jpg"
+    save_feat_path = FACE_DB_DIR / f"{safe_name}.npy"
+
+    imwrite_unicode(str(save_img_path), aligned_crop)
+    np.save(str(save_feat_path), feature)
+
+    face_engine.targets[safe_name] = {
+        "embedding": feature,
+        "image_path": str(save_img_path),
+        "face_crop": aligned_crop,
+    }
+
+    face_runtime.add_log(
+        "REGISTER",
+        safe_name,
+        1.0,
+        message=f"Registered 1-Shot Target Profile: '{safe_name}'",
+    )
+
+    return {
+        "success": True,
+        "name": safe_name,
+        "message": f"บันทึกใบหน้าเป้าหมาย '{safe_name}' สำเร็จ",
+        "image_base64": img_to_base64(aligned_crop, quality=88),
+    }
+
+
+@app.delete("/api/face/targets/{name}")
+def delete_face_target(name: str):
+    face_engine.remove_target(name)
+    face_runtime.add_log("SYSTEM", name, 0.0, message=f"Removed target '{name}' from database.")
+    return {"success": True}
+
+
+@app.post("/api/face/threshold")
+def set_face_threshold(req: ThresholdRequest):
+    face_engine.cosine_threshold = max(0.20, min(0.80, float(req.threshold)))
+    return {"success": True, "threshold": face_engine.cosine_threshold}
+
+
+@app.post("/api/face/camera/start")
+def start_face_camera(req: CameraStartRequest):
+    with face_runtime.control_lock:
+        if face_runtime.is_running:
+            stop_face_camera()
+
+        src_str = req.source.strip()
+        source = int(src_str) if src_str.isdigit() else src_str
+
+        if isinstance(source, int):
+            cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
+            if not cap.isOpened():
+                cap = cv2.VideoCapture(source)
+        else:
+            cap = cv2.VideoCapture(source)
+
+        if not cap.isOpened():
+            raise HTTPException(
+                status_code=400,
+                detail=f"ไม่สามารถเปิดกล้องหรือไฟล์วิดีโอจาก '{src_str}' ได้ กรุณาตรวจสอบการเชื่อมต่อกล้อง หรือสลับไปใช้โหมด Browser Webcam",
+            )
+
+        face_runtime.cap = cap
+        face_runtime.source = src_str
+        face_runtime.is_running = True
+        face_runtime.active_detections = []
+        face_runtime.add_log(
+            "SYSTEM",
+            "Camera",
+            1.0,
+            message=f"Started Face CCTV/Video stream (Source: {Path(src_str).name if not src_str.isdigit() else src_str})",
+        )
+        face_runtime.worker = threading.Thread(target=face_camera_worker, daemon=True)
+        face_runtime.worker.start()
+        return {"success": True, "source": src_str}
+
+
+@app.post("/api/face/videos/play")
+def play_face_saved_video(req: VideoSelection):
+    if Path(req.filename).name != req.filename:
+        raise HTTPException(status_code=400, detail="ชื่อไฟล์วิดีโอไม่ถูกต้อง")
+    path = VIDEOS_DIR / req.filename
+    if not path.is_file() or path.suffix.lower() not in {".mp4", ".avi", ".mov", ".mkv", ".webm"}:
+        raise HTTPException(status_code=404, detail="ไม่พบไฟล์วิดีโอ")
+    return start_face_camera(CameraStartRequest(source=str(path)))
+
+
+@app.post("/api/face/camera/stop")
+def stop_face_camera():
+    with face_runtime.control_lock:
+        face_runtime.is_running = False
+        if face_runtime.worker is not None:
+            face_runtime.worker.join(timeout=5)
+            face_runtime.worker = None
+        if face_runtime.cap is not None:
+            face_runtime.cap.release()
+            face_runtime.cap = None
+        face_runtime.latest_jpeg = None
+        face_runtime.active_detections = []
+        face_runtime.add_log("SYSTEM", "Camera", 0.0, message="Stopped Face CCTV/Video stream.")
+        return {"success": True}
+
+
+@app.post("/api/face/process_frame")
+def process_face_frame(req: FrameRequest):
+    raw_b64 = req.image_base64
+    if "," in raw_b64:
+        raw_b64 = raw_b64.split(",", 1)[1]
+    img_bytes = base64.b64decode(raw_b64)
+    nparr = np.frombuffer(img_bytes, np.uint8)
+    frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Invalid frame")
+
+    annotated, matches = face_engine.process_frame(frame)
+    _record_face_matches(annotated, matches, source_tag="Webcam/Image")
+
+    return {
+        "annotated_base64": img_to_base64(annotated, quality=88),
+        "matches": [{"name": m["name"], "score": round(m["score"] * 100, 1)} for m in matches],
+    }
+
+
+async def face_mjpeg_generator():
+    sent_frame = -1
+    while True:
+        with face_runtime.lock:
+            frame_bytes = face_runtime.latest_jpeg
+            frame_number = face_runtime.frame_number
+        if frame_bytes and frame_number != sent_frame:
+            sent_frame = frame_number
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
+            )
+        await asyncio.sleep(0.04)
+
+
+@app.get("/api/face/video_feed")
+def face_video_feed():
+    return StreamingResponse(
+        face_mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.get("/api/face/logs")
+def get_face_logs():
+    return {"logs": face_runtime.logs}
+
+
+@app.delete("/api/face/logs")
+def clear_face_logs():
+    face_runtime.logs.clear()
+    return {"success": True}
+
+
+@app.post("/api/face/open_captures")
+def open_face_captures():
+    return open_folder(FACE_CAPTURES_DIR)
+
+
 app.mount("/captures", StaticFiles(directory=str(CAPTURES_DIR)), name="captures")
+app.mount("/face_captures", StaticFiles(directory=str(FACE_CAPTURES_DIR)), name="face_captures")
 app.mount("/labels_out", StaticFiles(directory=str(LABELS_DIR)), name="labels_out")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

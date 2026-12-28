@@ -1,5 +1,7 @@
 captures/
+face_captures/
 labels_out/
+uploads/Drive_*.mp4
 *.db
 __pycache__/
 *.pyc

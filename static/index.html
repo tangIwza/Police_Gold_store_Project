@@ -99,6 +99,7 @@
       const [activePage, setActivePage] = useState('live-test');
       const [expandedGroups, setExpandedGroups] = useState({
         'Weapon Model Testing': true,
+        'Face Recognition (CCTV)': true,
         'Model & Notebook Info': true,
       });
 
@@ -146,10 +147,39 @@
       const [feedRetry, setFeedRetry] = useState(0);
       const [videoFullscreen, setVideoFullscreen] = useState(false);
 
+      // ================= FACE RECOGNITION (YuNet + SFace) STATE =================
+      const [faceStatus, setFaceStatus] = useState({
+        is_running: false,
+        source: "0",
+        fps: 0,
+        threshold: 0.363,
+        targets_count: 0,
+        total_matches: 0,
+        active_detections: [],
+      });
+      const [faceTargets, setFaceTargets] = useState([]);
+      const [faceLogs, setFaceLogs] = useState([]);
+      const [faceMode, setFaceMode] = useState('browser'); // 'browser', 'drive-clips', 'backend', 'image-test'
+      const [faceRtspSource, setFaceRtspSource] = useState('0');
+      const [faceBrowserActive, setFaceBrowserActive] = useState(false);
+      const [faceBrowserFrame, setFaceBrowserFrame] = useState('');
+      const [faceBrowserFps, setFaceBrowserFps] = useState(0);
+      const [faceCameraError, setFaceCameraError] = useState('');
+      const [faceTestImg, setFaceTestImg] = useState('');
+      const [faceTestMatches, setFaceTestMatches] = useState([]);
+      const [faceRegName, setFaceRegName] = useState('');
+      const [faceRegFile, setFaceRegFile] = useState(null);
+      const [faceRegPreview, setFaceRegPreview] = useState('');
+      const [faceRegSubmitting, setFaceRegSubmitting] = useState(false);
+      const [faceFeedKey, setFaceFeedKey] = useState(0);
+
       const videoRef = useRef(null);
       const videoDisplayRef = useRef(null);
       const canvasRef = useRef(null);
       const browserLoopRef = useRef(false);
+      const faceVideoRef = useRef(null);
+      const faceCanvasRef = useRef(null);
+      const faceBrowserLoopRef = useRef(false);
 
       const showToast = (msg, type = 'success') => {
         setToast({ msg, type });
@@ -184,10 +214,234 @@
         }
       };
 
+      const fetchFaceData = async () => {
+        try {
+          const [stRes, tgRes, lgRes] = await Promise.all([
+            fetch('/api/face/status'),
+            fetch('/api/face/targets'),
+            fetch('/api/face/logs'),
+          ]);
+          if (stRes.ok) setFaceStatus(await stRes.json());
+          if (tgRes.ok) setFaceTargets((await tgRes.json()).targets || []);
+          if (lgRes.ok) setFaceLogs((await lgRes.json()).logs || []);
+        } catch (err) {
+          console.error('Face data fetch error:', err);
+        }
+      };
+
+      const openFaceCapturesFolder = async () => {
+        try {
+          const res = await fetch('/api/face/open_captures', { method: 'POST' });
+          if (!res.ok) throw new Error('ไม่สามารถเปิดโฟลเดอร์ได้');
+        } catch (err) {
+          showToast(err.message || 'ไม่สามารถเปิดโฟลเดอร์ได้', 'error');
+        }
+      };
+
+      const handleFaceThresholdChange = async (val) => {
+        const num = parseFloat(val);
+        setFaceStatus(prev => ({ ...prev, threshold: num }));
+        await fetch('/api/face/threshold', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ threshold: num }),
+        });
+      };
+
+      const handleFaceRegister = async (e) => {
+        e.preventDefault();
+        if (!faceRegName.trim() || !faceRegFile) {
+          showToast('กรุณากรอกชื่อเป้าหมายและเลือกรูปภาพใบหน้า', 'error');
+          return;
+        }
+        setFaceRegSubmitting(true);
+        try {
+          const formData = new FormData();
+          formData.append('name', faceRegName.trim());
+          formData.append('file', faceRegFile);
+          const res = await fetch('/api/face/targets', { method: 'POST', body: formData });
+          const data = await res.json();
+          if (!res.ok) {
+            showToast(data.detail || 'ไม่สามารถบันทึกใบหน้าได้', 'error');
+          } else {
+            showToast(data.message || 'บันทึกใบหน้าเป้าหมายสำเร็จ', 'success');
+            setFaceRegName('');
+            setFaceRegFile(null);
+            setFaceRegPreview(data.image_base64 || '');
+            fetchFaceData();
+          }
+        } catch (err) {
+          showToast('ไม่สามารถเชื่อมต่อกับเซิร์ฟเวอร์ได้', 'error');
+        } finally {
+          setFaceRegSubmitting(false);
+        }
+      };
+
+      const handleFaceDeleteTarget = async (name) => {
+        await fetch(`/api/face/targets/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        showToast(`ลบใบหน้า '${name}' ออกจากระบบแล้ว`, 'info');
+        fetchFaceData();
+      };
+
+      const stopFaceBrowserWebcam = () => {
+        faceBrowserLoopRef.current = false;
+        setFaceBrowserActive(false);
+        setFaceBrowserFrame('');
+        setFaceBrowserFps(0);
+        if (faceVideoRef.current && faceVideoRef.current.srcObject) {
+          faceVideoRef.current.srcObject.getTracks().forEach(t => t.stop());
+          faceVideoRef.current.srcObject = null;
+        }
+      };
+
+      const processFaceBrowserLoop = async () => {
+        let lastTime = performance.now();
+        while (faceBrowserLoopRef.current) {
+          if (faceVideoRef.current && faceCanvasRef.current && faceVideoRef.current.readyState >= 2) {
+            const vw = faceVideoRef.current.videoWidth || 640;
+            const vh = faceVideoRef.current.videoHeight || 480;
+            faceCanvasRef.current.width = vw;
+            faceCanvasRef.current.height = vh;
+            const ctx = faceCanvasRef.current.getContext('2d');
+            ctx.drawImage(faceVideoRef.current, 0, 0, vw, vh);
+            const dataUrl = faceCanvasRef.current.toDataURL('image/jpeg', 0.8);
+            try {
+              const res = await fetch('/api/face/process_frame', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ image_base64: dataUrl }),
+              });
+              if (res.ok) {
+                const result = await res.json();
+                setFaceBrowserFrame(result.annotated_base64);
+                setFaceStatus(prev => ({ ...prev, active_detections: result.matches || [] }));
+                const now = performance.now();
+                setFaceBrowserFps(Math.round((1000 / Math.max(1, now - lastTime)) * 10) / 10);
+                lastTime = now;
+              }
+            } catch (err) {}
+          }
+          await new Promise(r => setTimeout(r, 45));
+        }
+      };
+
+      const startFaceBrowserWebcam = async () => {
+        setFaceCameraError('');
+        try {
+          stopBrowserWebcam();
+          if (faceStatus.is_running) {
+            await fetch('/api/face/camera/stop', { method: 'POST' });
+          }
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 960 }, height: { ideal: 540 } },
+            audio: false,
+          });
+          if (faceVideoRef.current) {
+            faceVideoRef.current.srcObject = stream;
+            await faceVideoRef.current.play();
+          }
+          setFaceBrowserActive(true);
+          faceBrowserLoopRef.current = true;
+          processFaceBrowserLoop();
+          showToast('เปิดกล้อง Webcam ตรวจจับใบหน้าสำเร็จ', 'success');
+        } catch (err) {
+          setFaceCameraError(`ไม่สามารถเปิดกล้อง Webcam ได้ (${err.message})`);
+          showToast('ไม่สามารถเปิดกล้อง Webcam ได้', 'error');
+        }
+      };
+
+      const startFaceBackendCamera = async () => {
+        setFaceCameraError('');
+        stopFaceBrowserWebcam();
+        try {
+          const res = await fetch('/api/face/camera/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ source: faceRtspSource }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            setFaceCameraError(data.detail || 'ไม่สามารถเปิดกล้องได้');
+            showToast(data.detail || 'เปิดกล้องไม่สำเร็จ', 'error');
+          } else {
+            setFaceFeedKey(k => k + 1);
+            showToast(`เชื่อมต่อสัญญาณ Face CCTV (${faceRtspSource}) สำเร็จ`, 'success');
+            fetchFaceData();
+          }
+        } catch (err) {
+          setFaceCameraError('เกิดข้อผิดพลาดในการเชื่อมต่อกล้อง');
+        }
+      };
+
+      const playFaceSavedVideo = async (filename) => {
+        setFaceCameraError('');
+        stopFaceBrowserWebcam();
+        try {
+          const res = await fetch('/api/face/videos/play', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || 'ไม่สามารถเปิดคลิปได้');
+          setFaceFeedKey(k => k + 1);
+          showToast(`กำลังตรวจจับใบหน้าบนคลิป ${filename}`, 'success');
+          fetchFaceData();
+        } catch (err) {
+          showToast(err.message || 'ไม่สามารถเปิดคลิปได้', 'error');
+        }
+      };
+
+      const stopFaceBackendCamera = async () => {
+        await fetch('/api/face/camera/stop', { method: 'POST' });
+        fetchFaceData();
+        showToast('หยุดการสตรีมตรวจจับใบหน้าแล้ว', 'info');
+      };
+
+      const handleFaceTestSingleImage = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            const res = await fetch('/api/face/process_frame', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ image_base64: reader.result }),
+            });
+            if (res.ok) {
+              const data = await res.json();
+              setFaceTestImg(data.annotated_base64);
+              setFaceTestMatches(data.matches || []);
+              fetchFaceData();
+              if (data.matches?.length > 0) {
+                showToast(`ตรวจพบเป้าหมาย: ${data.matches.map(m => `${m.name} (${m.score}%)`).join(', ')}`, 'success');
+              } else {
+                showToast('ประมวลผลภาพเสร็จสิ้น (ไม่พบเป้าหมายที่ตรงกัน)', 'info');
+              }
+            }
+          } catch (err) {
+            showToast('เกิดข้อผิดพลาดในการประมวลผลภาพ', 'error');
+          }
+        };
+        reader.readAsDataURL(file);
+        e.target.value = '';
+      };
+
+      const navigatePage = (page) => {
+        if (page !== 'live-test' && browserStreamActive) stopBrowserWebcam();
+        if (page !== 'face-monitor' && faceBrowserActive) stopFaceBrowserWebcam();
+        setActivePage(page);
+      };
+
       useEffect(() => {
         fetchAllData();
+        fetchFaceData();
         fetchSavedVideos();
-        const timer = setInterval(fetchAllData, 1200);
+        const timer = setInterval(() => {
+          fetchAllData();
+          fetchFaceData();
+        }, 1400);
         return () => clearInterval(timer);
       }, []);
 
@@ -527,8 +781,15 @@
       const PAGE_INFO = {
         'live-test': { title: 'Gun & Knife Detection & Auto-Labeling Workbench', breadcrumb: ['Weapon Model Testing', 'Image & Video Workbench'] },
         'alert-logs': { title: 'Labeled Captures & Snapshots Gallery', breadcrumb: ['Weapon Model Testing', 'Labeled Gallery'] },
+        'face-monitor': { title: 'Live CCTV Face Recognition (YuNet + SFace)', breadcrumb: ['Face Recognition (CCTV)', 'Live Face Monitor'] },
+        'face-registry': { title: 'Target Face Registry (1-Shot DB)', breadcrumb: ['Face Recognition (CCTV)', 'Target Face Registry'] },
+        'face-logs': { title: 'Face Match History & Snapshots', breadcrumb: ['Face Recognition (CCTV)', 'Face Match Logs'] },
         'model-info': { title: 'Model Specs & Notebook Training Evaluation', breadcrumb: ['Model & Notebook Info', 'Specifications & Metrics'] },
       };
+
+      const isFacePage = activePage.startsWith('face-');
+      const isAnyFaceCameraActive = faceBrowserActive || faceStatus.is_running;
+      const faceCurrentFps = faceBrowserActive ? faceBrowserFps : faceStatus.fps;
 
       const isAnyStreamActive = browserStreamActive || status.is_running;
       const currentFps = browserStreamActive ? browserFps : status.fps;
@@ -543,6 +804,8 @@
         <div className={`flex h-screen bg-slate-200 overflow-hidden relative ${isDark ? 'dark' : ''}`}>
           <video ref={videoRef} className="hidden" playsInline muted />
           <canvas ref={canvasRef} className="hidden" />
+          <video ref={faceVideoRef} className="hidden" playsInline muted />
+          <canvas ref={faceCanvasRef} className="hidden" />
 
           {/* Toast */}
           {toast && (
@@ -562,9 +825,11 @@
               <div className="bg-white rounded-2xl max-w-4xl w-full overflow-hidden shadow-2xl border border-gray-200" onClick={e => e.stopPropagation()}>
                 <div className="px-5 py-3.5 border-b border-gray-100 flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Icon name="crosshair" size={18} className="text-red-600" />
+                    <Icon name={modalImage.name ? 'scan-face' : 'crosshair'} size={18} className={modalImage.name ? 'text-blue-900' : 'text-red-600'} />
                     <h3 className="font-bold text-gray-800 text-sm">
-                      Labeled Frame — อาวุธ {modalImage.total_boxes || 0} กรอบ
+                      {modalImage.name
+                        ? `Captured Face Match — ${modalImage.name} (${modalImage.score}%)`
+                        : `Labeled Frame — อาวุธ ${modalImage.total_boxes || 0} กรอบ`}
                     </h3>
                   </div>
                   <button onClick={() => setModalImage(null)} className="text-gray-400 hover:text-gray-700">
@@ -624,7 +889,7 @@
                 {(collapsed || expandedGroups['Weapon Model Testing']) && (
                   <div className={`${collapsed ? '' : 'ml-2 mt-0.5'} space-y-1`}>
                     <button
-                      onClick={() => setActivePage('live-test')}
+                      onClick={() => navigatePage('live-test')}
                       className={`w-full flex items-center ${collapsed ? 'justify-center p-2.5' : 'gap-2.5 px-3 py-2'} rounded-lg text-sm transition-colors ${
                         activePage === 'live-test'
                           ? 'bg-blue-900 text-white font-medium shadow-sm'
@@ -636,7 +901,7 @@
                     </button>
 
                     <button
-                      onClick={() => setActivePage('alert-logs')}
+                      onClick={() => navigatePage('alert-logs')}
                       className={`w-full flex items-center ${collapsed ? 'justify-center p-2.5' : 'gap-2.5 px-3 py-2'} rounded-lg text-sm transition-colors ${
                         activePage === 'alert-logs'
                           ? 'bg-blue-900 text-white font-medium shadow-sm'
@@ -650,6 +915,79 @@
                           {status.total_frames_tested > 0 && (
                             <span className="px-1.5 py-0.2 text-[10px] rounded-full bg-red-600 text-white font-bold">
                               {logs.filter(l => l.snapshot_url).length}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-2">
+                {!collapsed && (
+                  <button
+                    onClick={() => setExpandedGroups(p => ({ ...p, 'Face Recognition (CCTV)': !p['Face Recognition (CCTV)'] }))}
+                    className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold text-gray-500 uppercase tracking-wider hover:text-gray-700"
+                  >
+                    <div className="flex items-center gap-2">
+                      <Icon name="scan-face" size={15} />
+                      <span>Face Recognition (CCTV)</span>
+                    </div>
+                    <Icon name={expandedGroups['Face Recognition (CCTV)'] ? "chevron-down" : "chevron-right"} size={13} />
+                  </button>
+                )}
+
+                {(collapsed || expandedGroups['Face Recognition (CCTV)']) && (
+                  <div className={`${collapsed ? '' : 'ml-2 mt-0.5'} space-y-1`}>
+                    <button
+                      onClick={() => navigatePage('face-monitor')}
+                      className={`w-full flex items-center ${collapsed ? 'justify-center p-2.5' : 'gap-2.5 px-3 py-2'} rounded-lg text-sm transition-colors ${
+                        activePage === 'face-monitor'
+                          ? 'bg-blue-900 text-white font-medium shadow-sm'
+                          : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+                      }`}
+                    >
+                      <Icon name="scan-face" size={16} />
+                      {!collapsed && <span>Live Face Monitor</span>}
+                    </button>
+
+                    <button
+                      onClick={() => navigatePage('face-registry')}
+                      className={`w-full flex items-center ${collapsed ? 'justify-center p-2.5' : 'gap-2.5 px-3 py-2'} rounded-lg text-sm transition-colors ${
+                        activePage === 'face-registry'
+                          ? 'bg-blue-900 text-white font-medium shadow-sm'
+                          : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+                      }`}
+                    >
+                      <Icon name="user-check" size={16} />
+                      {!collapsed && (
+                        <div className="flex items-center justify-between flex-1">
+                          <span>Target Face Registry</span>
+                          <span className={`px-1.5 py-0.2 text-[10px] rounded-full font-bold ${
+                            activePage === 'face-registry' ? 'bg-blue-700 text-white' : 'bg-blue-100 text-blue-900'
+                          }`}>
+                            {faceStatus.targets_count}
+                          </span>
+                        </div>
+                      )}
+                    </button>
+
+                    <button
+                      onClick={() => navigatePage('face-logs')}
+                      className={`w-full flex items-center ${collapsed ? 'justify-center p-2.5' : 'gap-2.5 px-3 py-2'} rounded-lg text-sm transition-colors ${
+                        activePage === 'face-logs'
+                          ? 'bg-blue-900 text-white font-medium shadow-sm'
+                          : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+                      }`}
+                    >
+                      <Icon name="bell-ring" size={16} />
+                      {!collapsed && (
+                        <div className="flex items-center justify-between flex-1">
+                          <span>Face Match Logs</span>
+                          {faceStatus.total_matches > 0 && (
+                            <span className="px-1.5 py-0.2 text-[10px] rounded-full bg-emerald-500 text-white font-bold">
+                              {faceStatus.total_matches}
                             </span>
                           )}
                         </div>
@@ -676,7 +1014,7 @@
                 {(collapsed || expandedGroups['Model & Notebook Info']) && (
                   <div className={`${collapsed ? '' : 'ml-2 mt-0.5'} space-y-1`}>
                     <button
-                      onClick={() => setActivePage('model-info')}
+                      onClick={() => navigatePage('model-info')}
                       className={`w-full flex items-center ${collapsed ? 'justify-center p-2.5' : 'gap-2.5 px-3 py-2'} rounded-lg text-sm transition-colors ${
                         activePage === 'model-info'
                           ? 'bg-blue-900 text-white font-medium shadow-sm'
@@ -730,26 +1068,83 @@
               </div>
 
               <div className="flex items-center gap-2.5 shrink-0">
-                <button
-                  onClick={() => openFolder('captures')}
-                  className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-200 bg-gray-50 hover:bg-gray-100 text-xs font-semibold text-gray-700 transition-colors"
-                >
-                  <Icon name="folder-open" size={14} />
-                  <span>เปิดโฟลเดอร์ภาพ/วิดีโอที่ตีกรอบแล้ว</span>
-                </button>
+                {isFacePage ? (
+                  <button
+                    onClick={openFaceCapturesFolder}
+                    className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-xs font-semibold text-blue-900 transition-colors"
+                  >
+                    <Icon name="folder-open" size={14} />
+                    <span>เปิดโฟลเดอร์ภาพจับคู่ใบหน้า</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      onClick={() => openFolder('captures')}
+                      className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-200 bg-gray-50 hover:bg-gray-100 text-xs font-semibold text-gray-700 transition-colors"
+                    >
+                      <Icon name="folder-open" size={14} />
+                      <span>เปิดโฟลเดอร์ภาพ/วิดีโอที่ตีกรอบแล้ว</span>
+                    </button>
 
-                <button
-                  onClick={() => openFolder('labels')}
-                  className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-800 transition-colors"
-                >
-                  <Icon name="file-text" size={14} />
-                  <span>เปิดโฟลเดอร์ YOLO Labels (.txt)</span>
-                </button>
+                    <button
+                      onClick={() => openFolder('labels')}
+                      className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-800 transition-colors"
+                    >
+                      <Icon name="file-text" size={14} />
+                      <span>เปิดโฟลเดอร์ YOLO Labels (.txt)</span>
+                    </button>
+                  </>
+                )}
               </div>
             </header>
 
             <main className="flex-1 overflow-y-auto p-6 space-y-6 modern-scrollbar">
               {/* 1. KPI Summary Cards */}
+              {isFacePage ? (
+                <div>
+                  <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
+                    Real-Time Face Recognition Telemetry (YuNet + SFace 1-Shot)
+                  </h3>
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm flex flex-col justify-between">
+                      <span className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider">CAMERA / STREAM STATUS</span>
+                      <div className="mt-1.5 flex items-center justify-between">
+                        <span className={`px-2.5 py-0.5 text-[11px] font-semibold rounded-full border inline-flex items-center gap-1.5 ${
+                          isAnyFaceCameraActive ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'
+                        }`}>
+                          <span className={`w-1.5 h-1.5 rounded-full ${isAnyFaceCameraActive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}`} />
+                          {isAnyFaceCameraActive ? 'ONLINE' : 'OFFLINE'}
+                        </span>
+                        <span className="text-[10px] text-gray-400 font-semibold">YuNet + SFace</span>
+                      </div>
+                    </div>
+
+                    <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm flex flex-col justify-between">
+                      <span className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider">REGISTERED TARGETS</span>
+                      <div className="mt-1 flex items-baseline justify-between">
+                        <span className="text-2xl font-bold text-blue-900">{faceStatus.targets_count}</span>
+                        <span className="text-[10px] text-blue-700 font-semibold">1-Shot SFace DB</span>
+                      </div>
+                    </div>
+
+                    <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm flex flex-col justify-between">
+                      <span className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider">TOTAL TARGET MATCHES</span>
+                      <div className="mt-1 flex items-baseline justify-between">
+                        <span className="text-2xl font-bold text-emerald-600">{faceStatus.total_matches}</span>
+                        <span className="text-[10px] text-emerald-700 font-semibold">Matches Logged</span>
+                      </div>
+                    </div>
+
+                    <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm flex flex-col justify-between">
+                      <span className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider">INFERENCE SPEED</span>
+                      <div className="mt-1 flex items-baseline gap-1.5">
+                        <span className="text-2xl font-bold text-blue-900">{isAnyFaceCameraActive ? faceCurrentFps : 'Ready'}</span>
+                        {isAnyFaceCameraActive && <span className="text-xs text-gray-500 font-medium">FPS</span>}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
               <div>
                 <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
                   Real-Time Gun & Knife Object Detection & Auto-Labeling Telemetry
@@ -807,6 +1202,7 @@
                   </div>
                 </div>
               </div>
+              )}
 
               {/* ==================== PAGE 1: WORKBENCH ==================== */}
               {activePage === 'live-test' && (
@@ -1428,6 +1824,532 @@
                         <h3 className="text-xs font-bold text-gray-700 uppercase">Faster R-CNN MobileNetV3 Sample Prediction</h3>
                         <img src="/static/assets/frcnn_prediction.png" alt="Faster R-CNN Prediction" className="w-full rounded-lg border border-gray-100" />
                       </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ==================== PAGE 4: LIVE FACE MONITOR ==================== */}
+              {activePage === 'face-monitor' && (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  {/* Left 8 Cols: Face CCTV Viewport */}
+                  <div className="lg:col-span-8 space-y-6">
+                    <div className="bg-white rounded-xl border border-gray-100 shadow-sm overflow-hidden">
+                      <div className="p-4 border-b border-gray-100 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-900 flex items-center justify-center">
+                            <Icon name="scan-face" size={18} />
+                          </div>
+                          <div>
+                            <h2 className="text-sm font-bold text-gray-800">Live CCTV Face Recognition Viewport</h2>
+                            <p className="text-[11px] text-gray-500">ตรวจจับและเทียบใบหน้าเป้าหมายแบบ 1-Shot (YuNet + SFace 128-D)</p>
+                          </div>
+                        </div>
+
+                        <div className="inline-flex flex-wrap rounded-lg bg-slate-100 p-1 text-xs font-semibold gap-1">
+                          <button
+                            onClick={() => setFaceMode('browser')}
+                            className={`px-3 py-1.5 rounded-md transition-all ${
+                              faceMode === 'browser' ? 'bg-blue-900 text-white shadow-sm' : 'text-gray-600 hover:text-gray-900'
+                            }`}
+                          >
+                            1. กล้อง Webcam
+                          </button>
+                          <button
+                            onClick={() => setFaceMode('drive-clips')}
+                            className={`px-3 py-1.5 rounded-md transition-all ${
+                              faceMode === 'drive-clips' ? 'bg-blue-900 text-white shadow-sm' : 'text-gray-600 hover:text-gray-900'
+                            }`}
+                          >
+                            2. คลิป Drive Demo
+                          </button>
+                          <button
+                            onClick={() => setFaceMode('backend')}
+                            className={`px-3 py-1.5 rounded-md transition-all ${
+                              faceMode === 'backend' ? 'bg-blue-900 text-white shadow-sm' : 'text-gray-600 hover:text-gray-900'
+                            }`}
+                          >
+                            3. CCTV / RTSP / พาธ
+                          </button>
+                          <button
+                            onClick={() => setFaceMode('image-test')}
+                            className={`px-3 py-1.5 rounded-md transition-all ${
+                              faceMode === 'image-test' ? 'bg-blue-900 text-white shadow-sm' : 'text-gray-600 hover:text-gray-900'
+                            }`}
+                          >
+                            4. ทดสอบรูปภาพ
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Sub-toolbar per face mode */}
+                      <div className="px-4 py-3 bg-slate-50 border-b border-gray-100 flex flex-wrap items-center justify-between gap-3">
+                        {faceMode === 'browser' && (
+                          <div className="flex items-center justify-between w-full flex-wrap gap-2">
+                            <span className="text-xs text-gray-600">
+                              เปิดกล้อง Webcam บนเครื่องเพื่อสแกนและจับคู่ใบหน้าแบบ Real-Time
+                            </span>
+                            {!faceBrowserActive ? (
+                              <button
+                                onClick={startFaceBrowserWebcam}
+                                className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold flex items-center gap-2 shadow-sm"
+                              >
+                                <Icon name="play" size={14} /> เปิดกล้อง Webcam
+                              </button>
+                            ) : (
+                              <button
+                                onClick={stopFaceBrowserWebcam}
+                                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-semibold flex items-center gap-2 shadow-sm"
+                              >
+                                <Icon name="square" size={14} /> หยุดกล้อง
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {faceMode === 'drive-clips' && (
+                          <div className="flex items-center justify-between w-full flex-wrap gap-2">
+                            <div className="flex items-center flex-wrap gap-2">
+                              {savedVideos.length === 0 ? (
+                                <span className="text-xs text-gray-500">ไม่พบคลิป Drive_* ในโฟลเดอร์ uploads/</span>
+                              ) : (
+                                savedVideos.map(v => (
+                                  <button
+                                    key={v.filename}
+                                    onClick={() => playFaceSavedVideo(v.filename)}
+                                    className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+                                  >
+                                    <Icon name="play-circle" size={13} /> {v.filename}
+                                  </button>
+                                ))
+                              )}
+                            </div>
+                            {faceStatus.is_running && (
+                              <button
+                                onClick={stopFaceBackendCamera}
+                                className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5"
+                              >
+                                <Icon name="square" size={13} /> หยุดวิดีโอ
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {faceMode === 'backend' && (
+                          <div className="flex items-center gap-2 w-full flex-wrap">
+                            <input
+                              type="text"
+                              value={faceRtspSource}
+                              onChange={e => setFaceRtspSource(e.target.value)}
+                              placeholder="ใส่ 0 สำหรับ USB Camera หรือ rtsp://... หรือ พาธไฟล์วิดีโอในเครื่อง"
+                              className="flex-1 min-w-[240px] px-3 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            />
+                            {!faceStatus.is_running ? (
+                              <button
+                                onClick={startFaceBackendCamera}
+                                className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+                              >
+                                <Icon name="play" size={14} /> เริ่มสตรีม
+                              </button>
+                            ) : (
+                              <button
+                                onClick={stopFaceBackendCamera}
+                                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+                              >
+                                <Icon name="square" size={14} /> หยุดสตรีม
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {faceMode === 'image-test' && (
+                          <div className="flex items-center justify-between w-full flex-wrap gap-2">
+                            <span className="text-xs text-gray-600">
+                              อัปโหลดรูปภาพเพื่อทดสอบการตรวจจับและจับคู่ใบหน้ากับฐานข้อมูล 1-Shot
+                            </span>
+                            <label className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold flex items-center gap-2 cursor-pointer shadow-sm">
+                              <Icon name="upload" size={14} />
+                              <span>เลือกรูปภาพเพื่อทดสอบ</span>
+                              <input type="file" accept="image/*" onChange={handleFaceTestSingleImage} className="hidden" />
+                            </label>
+                          </div>
+                        )}
+                      </div>
+
+                      {faceCameraError && (
+                        <div className="px-4 py-2.5 bg-red-50 border-b border-red-100 text-red-700 text-xs flex items-center gap-2">
+                          <Icon name="alert-triangle" size={15} />
+                          <span>{faceCameraError}</span>
+                        </div>
+                      )}
+
+                      {/* Face Display Canvas */}
+                      <div className="relative bg-[#0b1520] min-h-[430px] flex items-center justify-center overflow-hidden">
+                        {faceMode === 'browser' && (
+                          faceBrowserActive && faceBrowserFrame ? (
+                            <img src={faceBrowserFrame} alt="Face Webcam Stream" className="max-h-[480px] w-auto object-contain" />
+                          ) : (
+                            <div className="text-center p-8 space-y-3">
+                              <div className="w-14 h-14 rounded-2xl bg-slate-800/90 text-blue-400 flex items-center justify-center mx-auto border border-slate-700">
+                                <Icon name="scan-face" size={28} />
+                              </div>
+                              <p className="text-slate-200 font-semibold text-sm">พร้อมสแกนใบหน้าผ่านกล้อง Webcam</p>
+                              <p className="text-slate-400 text-xs max-w-md mx-auto">
+                                กดปุ่ม "เปิดกล้อง Webcam" ด้านบนเพื่อเริ่มจับคู่ใบหน้ากับเป้าหมายในระบบ ({faceStatus.targets_count} เป้าหมาย)
+                              </p>
+                            </div>
+                          )
+                        )}
+
+                        {(faceMode === 'drive-clips' || faceMode === 'backend') && (
+                          faceStatus.is_running ? (
+                            <img
+                              key={faceFeedKey}
+                              src={`/api/face/video_feed?v=${faceFeedKey}`}
+                              alt="Face CCTV Feed"
+                              className="max-h-[480px] w-auto object-contain"
+                            />
+                          ) : (
+                            <div className="text-center p-8 space-y-3">
+                              <div className="w-14 h-14 rounded-2xl bg-slate-800/90 text-amber-400 flex items-center justify-center mx-auto border border-slate-700">
+                                <Icon name="video" size={28} />
+                              </div>
+                              <p className="text-slate-200 font-semibold text-sm">
+                                {faceMode === 'drive-clips' ? 'เลือกคลิป Drive Demo ด้านบนเพื่อเริ่มสแกนใบหน้า' : 'เชื่อมต่อกล้อง CCTV / RTSP / พาธวิดีโอ'}
+                              </p>
+                            </div>
+                          )
+                        )}
+
+                        {faceMode === 'image-test' && (
+                          faceTestImg ? (
+                            <img src={faceTestImg} alt="Face Image Test Result" className="max-h-[480px] w-auto object-contain" />
+                          ) : (
+                            <div className="text-center p-8 space-y-3">
+                              <div className="w-14 h-14 rounded-2xl bg-slate-800/90 text-blue-400 flex items-center justify-center mx-auto border border-slate-700">
+                                <Icon name="image-plus" size={28} />
+                              </div>
+                              <p className="text-slate-200 font-semibold text-sm">อัปโหลดรูปภาพเพื่อทดสอบการจดจำใบหน้า</p>
+                            </div>
+                          )
+                        )}
+                      </div>
+
+                      {/* Similarity Threshold Bar */}
+                      <div className="p-4 bg-white border-t border-gray-100 flex flex-wrap items-center justify-between gap-4">
+                        <div className="flex items-center gap-3 flex-1 min-w-[260px]">
+                          <span className="text-xs font-semibold text-gray-700 whitespace-nowrap">
+                            ความแม่นยำในการจับคู่ (Cosine Similarity): <strong className="text-blue-900">{(faceStatus.threshold * 100).toFixed(1)}%</strong>
+                          </span>
+                          <input
+                            type="range"
+                            min="0.20"
+                            max="0.75"
+                            step="0.01"
+                            value={faceStatus.threshold}
+                            onChange={e => handleFaceThresholdChange(e.target.value)}
+                            className="w-full max-w-xs accent-blue-900 cursor-pointer"
+                          />
+                        </div>
+                        <span className="text-[11px] text-gray-500">ค่าแนะนำ OpenCV SFace: 36.3%</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Right 4 Cols: Active Detections & Registered Targets Quick List */}
+                  <div className="lg:col-span-4 space-y-6">
+                    <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-5 space-y-3">
+                      <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+                        <div className="flex items-center gap-2">
+                          <Icon name="shield-check" size={17} className="text-emerald-600" />
+                          <h3 className="text-sm font-bold text-gray-800">Active Face Matches</h3>
+                        </div>
+                        <span className="text-xs font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
+                          {(faceMode === 'image-test' ? faceTestMatches : faceStatus.active_detections || []).length} Match
+                        </span>
+                      </div>
+
+                      {(faceMode === 'image-test' ? faceTestMatches : faceStatus.active_detections || []).length === 0 ? (
+                        <p className="text-xs text-gray-400 py-3 text-center">ยังไม่พบใบหน้าเป้าหมายที่ตรงกันในเฟรมปัจจุบัน</p>
+                      ) : (
+                        <div className="space-y-2">
+                          {(faceMode === 'image-test' ? faceTestMatches : faceStatus.active_detections || []).map((m, idx) => (
+                            <div key={idx} className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-between text-xs">
+                              <span className="font-bold text-emerald-900">{m.name}</span>
+                              <span className="font-mono font-bold text-emerald-700">{m.score}%</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="bg-white rounded-xl border border-gray-100 shadow-sm overflow-hidden">
+                      <div className="p-4 border-b border-gray-100 flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <Icon name="users" size={16} className="text-blue-900" />
+                          <h3 className="text-sm font-bold text-gray-800">ใบหน้าเป้าหมาย ({faceTargets.length})</h3>
+                        </div>
+                        <button
+                          onClick={() => navigatePage('face-registry')}
+                          className="text-xs font-semibold text-blue-900 hover:underline"
+                        >
+                          + เพิ่มเป้าหมาย
+                        </button>
+                      </div>
+
+                      <div className="p-3 max-h-[300px] overflow-y-auto space-y-2 modern-scrollbar">
+                        {faceTargets.length === 0 ? (
+                          <div className="py-6 text-center text-xs text-gray-400">
+                            ยังไม่มีใบหน้าเป้าหมายในระบบ
+                          </div>
+                        ) : (
+                          faceTargets.map(t => (
+                            <div key={t.name} className="p-2.5 rounded-lg border border-gray-100 bg-slate-50/80 flex items-center justify-between gap-3">
+                              <div className="flex items-center gap-3 min-w-0">
+                                {t.image_base64 ? (
+                                  <img src={t.image_base64} alt={t.name} className="w-10 h-10 rounded-lg object-cover border border-gray-200 shrink-0" />
+                                ) : (
+                                  <div className="w-10 h-10 rounded-lg bg-blue-100 text-blue-900 flex items-center justify-center shrink-0">
+                                    <Icon name="user" size={16} />
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold text-gray-800 truncate">{t.name}</p>
+                                  <p className="text-[10px] text-gray-500">{t.dimensions}</p>
+                                </div>
+                              </div>
+                              <button
+                                onClick={() => handleFaceDeleteTarget(t.name)}
+                                className="text-gray-400 hover:text-red-600 p-1"
+                                title="ลบเป้าหมาย"
+                              >
+                                <Icon name="trash-2" size={14} />
+                              </button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Bottom Full-Width: Recent Face Logs */}
+                  <div className="lg:col-span-12">
+                    <div className="bg-white rounded-xl border border-gray-100 shadow-sm overflow-hidden">
+                      <div className="p-4 border-b border-gray-100 flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <Icon name="activity" size={17} className="text-blue-900" />
+                          <h3 className="text-sm font-bold text-gray-800">ประวัติการตรวจจับใบหน้าล่าสุด (Face Match Logs)</h3>
+                        </div>
+                        <button
+                          onClick={async () => { await fetch('/api/face/logs', { method: 'DELETE' }); fetchFaceData(); }}
+                          className="text-xs text-gray-500 hover:text-red-600 font-medium"
+                        >
+                          ล้างประวัติ
+                        </button>
+                      </div>
+                      <div className="overflow-x-auto max-h-[240px] modern-scrollbar">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="bg-slate-50 border-b border-gray-100 text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                              <th className="py-2.5 px-4">เวลา</th>
+                              <th className="py-2.5 px-4">ประเภท</th>
+                              <th className="py-2.5 px-4">เป้าหมาย</th>
+                              <th className="py-2.5 px-4">ความเหมือน</th>
+                              <th className="py-2.5 px-4">รายละเอียด</th>
+                              <th className="py-2.5 px-4 text-right">ภาพถ่าย</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-100 text-xs">
+                            {faceLogs.length === 0 ? (
+                              <tr>
+                                <td colSpan="6" className="py-8 text-center text-gray-400">ยังไม่มีประวัติการตรวจจับใบหน้า</td>
+                              </tr>
+                            ) : (
+                              faceLogs.slice(0, 20).map(log => (
+                                <tr key={log.id} className="hover:bg-slate-50/80 transition-colors">
+                                  <td className="py-2.5 px-4 font-mono text-gray-500 whitespace-nowrap">{log.timestamp}</td>
+                                  <td className="py-2.5 px-4">
+                                    <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${
+                                      log.type === 'MATCH' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
+                                      log.type === 'REGISTER' ? 'bg-blue-50 text-blue-700 border-blue-200' :
+                                      'bg-slate-100 text-slate-600 border-slate-200'
+                                    }`}>{log.type}</span>
+                                  </td>
+                                  <td className="py-2.5 px-4 font-bold text-gray-800">{log.name}</td>
+                                  <td className="py-2.5 px-4 font-mono font-semibold text-emerald-700">
+                                    {log.type === 'MATCH' ? `${log.score}%` : '-'}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-gray-600">{log.message}</td>
+                                  <td className="py-2.5 px-4 text-right">
+                                    {log.snapshot_url ? (
+                                      <button
+                                        onClick={() => setModalImage(log)}
+                                        className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-900 rounded-md font-semibold text-[11px] inline-flex items-center gap-1"
+                                      >
+                                        <Icon name="image" size={12} /> ดูภาพ
+                                      </button>
+                                    ) : <span className="text-gray-300">-</span>}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ==================== PAGE 5: TARGET FACE REGISTRY ==================== */}
+              {activePage === 'face-registry' && (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <div className="lg:col-span-4">
+                    <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-5 space-y-4">
+                      <div className="flex items-center gap-2 border-b border-gray-100 pb-3">
+                        <Icon name="user-plus" size={18} className="text-blue-900" />
+                        <h2 className="text-sm font-bold text-gray-800">ลงทะเบียนใบหน้าเป้าหมาย (1-Shot)</h2>
+                      </div>
+                      <form onSubmit={handleFaceRegister} className="space-y-4">
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1">ชื่อเป้าหมาย / บุคคล</label>
+                          <input
+                            type="text"
+                            value={faceRegName}
+                            onChange={e => setFaceRegName(e.target.value)}
+                            placeholder="เช่น Suspect_01 หรือ ชื่อบุคคล"
+                            className="w-full px-3 py-2 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1">รูปภาพใบหน้า (ใช้เพียง 1 รูป)</label>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={e => {
+                              const f = e.target.files?.[0];
+                              if (f) {
+                                setFaceRegFile(f);
+                                setFaceRegPreview(URL.createObjectURL(f));
+                              }
+                            }}
+                            className="w-full text-xs text-gray-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-900 hover:file:bg-blue-100"
+                          />
+                        </div>
+                        {faceRegPreview && (
+                          <div className="p-2 bg-slate-50 rounded-xl border border-gray-200 flex justify-center">
+                            <img src={faceRegPreview} alt="Preview" className="max-h-44 rounded-lg object-contain" />
+                          </div>
+                        )}
+                        <button
+                          type="submit"
+                          disabled={faceRegSubmitting}
+                          className="w-full py-2.5 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-2 shadow-sm"
+                        >
+                          <Icon name="save" size={14} />
+                          <span>{faceRegSubmitting ? 'กำลังสกัด Feature 128-D...' : 'บันทึกใบหน้าเข้าสู่ระบบ'}</span>
+                        </button>
+                      </form>
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-8">
+                    <div className="bg-white rounded-xl border border-gray-100 shadow-sm overflow-hidden">
+                      <div className="p-5 border-b border-gray-100 flex items-center justify-between">
+                        <div>
+                          <h2 className="text-sm font-bold text-gray-800">ฐานข้อมูลใบหน้าเป้าหมายที่ลงทะเบียนแล้ว ({faceTargets.length})</h2>
+                          <p className="text-xs text-gray-500">จัดเก็บเป็น Aligned Face Crop + SFace 128-D Vector ใน `targets_db/`</p>
+                        </div>
+                      </div>
+                      <div className="p-5 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
+                        {faceTargets.length === 0 ? (
+                          <div className="col-span-full py-12 text-center text-gray-400 text-xs">
+                            ยังไม่มีใบหน้าเป้าหมายในฐานข้อมูล — กรุณาเพิ่มทางซ้ายมือ
+                          </div>
+                        ) : (
+                          faceTargets.map(t => (
+                            <div key={t.name} className="border border-gray-200 rounded-xl overflow-hidden bg-slate-50/60 shadow-sm">
+                              <div className="bg-slate-900 h-40 flex items-center justify-center overflow-hidden">
+                                {t.image_base64 ? (
+                                  <img src={t.image_base64} alt={t.name} className="h-full w-full object-cover" />
+                                ) : (
+                                  <Icon name="user" size={40} className="text-slate-600" />
+                                )}
+                              </div>
+                              <div className="p-3.5 space-y-2">
+                                <div className="flex items-center justify-between">
+                                  <p className="text-xs font-bold text-gray-800 truncate">{t.name}</p>
+                                  <span className="px-2 py-0.5 text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full">Active</span>
+                                </div>
+                                <p className="text-[11px] text-gray-500">{t.dimensions}</p>
+                                <button
+                                  onClick={() => handleFaceDeleteTarget(t.name)}
+                                  className="w-full py-1.5 text-xs font-semibold text-red-600 bg-red-50 hover:bg-red-100 rounded-lg border border-red-200 flex items-center justify-center gap-1"
+                                >
+                                  <Icon name="trash-2" size={12} /> ลบออกจากฐานข้อมูล
+                                </button>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ==================== PAGE 6: FACE MATCH LOGS & SNAPSHOTS ==================== */}
+              {activePage === 'face-logs' && (
+                <div className="bg-white rounded-xl border border-gray-100 shadow-sm overflow-hidden">
+                  <div className="p-5 border-b border-gray-100 flex items-center justify-between flex-wrap gap-3">
+                    <div>
+                      <h2 className="text-base font-bold text-gray-800">คลังภาพจับคู่ใบหน้าและประวัติการแจ้งเตือนทั้งหมด</h2>
+                      <p className="text-xs text-gray-500">คลิกที่ภาพเพื่อขยายดูรายละเอียดการจับคู่ (บันทึกไว้ใน `face_captures/`)</p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={openFaceCapturesFolder}
+                        className="px-4 py-2 bg-blue-900 text-white rounded-lg text-xs font-semibold flex items-center gap-2"
+                      >
+                        <Icon name="folder-open" size={14} /> เปิดโฟลเดอร์เก็บภาพใบหน้า
+                      </button>
+                      <button
+                        onClick={async () => { await fetch('/api/face/logs', { method: 'DELETE' }); fetchFaceData(); }}
+                        className="px-4 py-2 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-lg text-xs font-semibold"
+                      >
+                        ล้างประวัติ
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-4">
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {faceLogs.filter(l => l.snapshot_url).length === 0 ? (
+                        <div className="col-span-full py-12 text-center text-gray-400 text-sm">
+                          ยังไม่มีภาพการจับคู่ใบหน้าที่ถูกบันทึกไว้
+                        </div>
+                      ) : (
+                        faceLogs.filter(l => l.snapshot_url).map(log => (
+                          <div key={log.id} className="border border-gray-200 rounded-xl overflow-hidden bg-white shadow-sm">
+                            <img
+                              src={log.snapshot_url}
+                              alt={log.name}
+                              className="w-full h-48 object-cover cursor-pointer"
+                              onClick={() => setModalImage(log)}
+                            />
+                            <div className="p-3.5 space-y-1.5">
+                              <div className="flex items-center justify-between">
+                                <span className="px-2.5 py-0.5 text-[11px] font-bold rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  MATCH: {log.name}
+                                </span>
+                                <span className="text-xs font-mono font-bold text-emerald-700">{log.score}%</span>
+                              </div>
+                              <p className="text-xs text-gray-600">{log.message}</p>
+                              <p className="text-[11px] text-gray-400">{log.timestamp}</p>
+                            </div>
+                          </div>
+                        ))
+                      )}
                     </div>
                   </div>
                 </div>
